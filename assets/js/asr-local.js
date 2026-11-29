@@ -259,7 +259,7 @@ async function readPartsManifest() {
 */
 const PARTS_CACHE = 'kotoba-asr-parts-v1';
 const SEG_BYTES = 4 * 1024 * 1024;
-const SEG_CONCURRENCY = 8;   // 全局并发请求数上限
+const SEG_CONCURRENCY = 3;   // 全局并发请求数上限（见下方说明，别再往上调）
 
 async function openPartsCache() {
   try { return await caches.open(PARTS_CACHE); } catch { return null; }
@@ -400,6 +400,7 @@ async function downloadParts(m, onProgress) {
   const loaded = new Array(n).fill(0);
   const want = Array.from({ length: n }, (_, i) => sizeOf(i));
   const bufs = new Array(n).fill(null);
+  const partSegs = new Array(n).fill(null);
   const emit = () => {
     localState.loaded = loaded.reduce((a, b) => a + b, 0);
     localState.total = total;
@@ -426,68 +427,75 @@ async function downloadParts(m, onProgress) {
     const segCount = Math.max(1, Math.ceil(size / SEG_BYTES));
     const segBufs = new Array(segCount).fill(null);
     const segLoaded = new Array(segCount).fill(0);
+    partSegs[i] = { segBufs, segLoaded, size, url };
 
-    // 一片内部的分段任务
-    const partTask = async () => {
-      const segTasks = [];
-      for (let s = 0; s < segCount; s++) {
-        const start = s * SEG_BYTES;
-        const end = Math.min(start + SEG_BYTES, size) - 1;
-        segTasks.push(async () => {
-          let lastErr = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              const buf = await fetchSeg(url, start, end, (got) => {
-                segLoaded[s] = got;
-                loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
-                emit();
-              });
-              segBufs[s] = buf;
-              segLoaded[s] = buf.byteLength;
+    for (let s = 0; s < segCount; s++) {
+      const start = s * SEG_BYTES;
+      const end = Math.min(start + SEG_BYTES, size) - 1;
+      tasks.push(async () => {
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const buf = await fetchSeg(url, start, end, (got) => {
+              segLoaded[s] = got;
               loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
               emit();
-              return;
-            } catch (e) {
-              lastErr = e;
-              if (e && e.code === 'NO_RANGE') throw e;   // 不支持 Range 就别重试了
-              segLoaded[s] = 0;
-              loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
-              emit();
-              if (attempt < 2) await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-            }
+            });
+            segBufs[s] = buf;
+            segLoaded[s] = buf.byteLength;
+            loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
+            emit();
+            return;
+          } catch (e) {
+            lastErr = e;
+            if (e && e.code === 'NO_RANGE') throw e;   // 服务器不认 Range，交给外层退路
+            segLoaded[s] = 0;
+            loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
+            emit();
+            if (attempt < 2) await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
           }
-          throw lastErr || new Error('分片下载失败');
-        });
-      }
-      await runPool(segTasks, SEG_CONCURRENCY);
-
-      // 拼这一片
-      const out = new Uint8Array(size);
-      let off = 0;
-      for (const b of segBufs) { out.set(new Uint8Array(b), off); off += b.byteLength; }
-      if (off !== size) throw new Error(`分片 ${i + 1} 拼接不完整（${off}/${size}）`);
-      bufs[i] = out.buffer;
-      await saveCachedPart(cache, url, out.buffer);
-    };
-
-    tasks.push(async () => {
-      try {
-        await partTask();
-      } catch (e) {
-        if (e && e.code === 'NO_RANGE') {
-          // 服务器完全不认 Range：退回整片下载（慢，但能用）
-          const buf = await fetchWhole(url, (got) => { loaded[i] = got; emit(); });
-          bufs[i] = buf;
-          await saveCachedPart(cache, url, buf);
-          return;
         }
-        throw e;
-      }
-    });
+        throw lastErr || new Error('分片下载失败');
+      });
+    }
   }
 
-  // 分片之间也限制在同一个并发池里，避免 3×4 段把手机打满
-  await runPool(tasks, 2);
+  try {
+    /* 全局 3 路并发。别贪多：浏览器对一个域名只开一条 HTTP/2 连接，
+       8 个流挤在一条被限速的管道上，每个流都慢到像卡死（实测会触发看门狗）。
+       3 路是把 curl 实测的带宽叠满又不互相饿死的值。 */
+    await runPool(tasks, SEG_CONCURRENCY);
+  } catch (e) {
+    if (e && e.code === 'NO_RANGE') {
+      // 服务器完全不认 Range：逐片整包下载（慢，但能用）
+      for (let i = 0; i < n; i++) {
+        if (bufs[i]) continue;
+        const buf = await fetchWhole(urls[i], (got) => { loaded[i] = got; emit(); });
+        bufs[i] = buf;
+        await saveCachedPart(cache, urls[i], buf);
+      }
+      const outAll = new Uint8Array(total);
+      let o2 = 0;
+      for (const b of bufs) { outAll.set(new Uint8Array(b), o2); o2 += b.byteLength; }
+      localState.loaded = total;
+      localState.total = total;
+      onProgress && onProgress({ phase: 'loading', loaded: total, total });
+      return outAll.buffer;
+    }
+    throw e;
+  }
+
+  // 段都到齐了，拼成整片并立刻存档（存档粒度 = 分片，失败重来时只需补没下完的片）
+  for (let i = 0; i < n; i++) {
+    if (bufs[i]) continue;
+    const { segBufs, size, url } = partSegs[i];
+    const out = new Uint8Array(size);
+    let p = 0;
+    for (const b of segBufs) { out.set(new Uint8Array(b), p); p += b.byteLength; }
+    if (p !== size) throw new Error(`分片 ${i + 1} 拼接不完整（${p}/${size}）`);
+    bufs[i] = out.buffer;
+    await saveCachedPart(cache, url, out.buffer);
+  }
 
   const out = new Uint8Array(total);
   let off = 0;
