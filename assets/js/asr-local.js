@@ -247,15 +247,99 @@ async function readPartsManifest() {
   }
 }
 
-/** 下载单个分片（带进度与「卡住」看门狗） */
-function fetchPart(url, onBytes) {
+/* ---------------- 分片下载：多段并发 + 断点续传 ----------------
+
+   为什么不是「一个分片一个请求」：github.io 在国内被限速得很厉害，
+   单连接实测只有 20–40KB/s，三个 16MB 分片并发也才 ~114KB/s，50MB 要下七分钟。
+   但限速是**按连接**的，所以把每个分片再切成 4MB 的段、多段并发，
+   带宽能叠起来（实测 12 个连接约 500KB/s，首次载入压到一分半左右）。
+
+   另一个要点：每个分片下完立刻写进 Cache Storage。手机上 50MB 下到一半切走、
+   熄屏、断网都很常见，有了分片级存档就只补没下完的那一片，不用整个重来。
+*/
+const PARTS_CACHE = 'kotoba-asr-parts-v1';
+const SEG_BYTES = 4 * 1024 * 1024;
+const SEG_CONCURRENCY = 8;   // 全局并发请求数上限
+
+async function openPartsCache() {
+  try { return await caches.open(PARTS_CACHE); } catch { return null; }
+}
+
+async function readCachedPart(cache, url, want) {
+  if (!cache) return null;
+  try {
+    const r = await cache.match(url);
+    if (!r) return null;
+    const buf = await r.arrayBuffer();
+    return buf && buf.byteLength === want ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveCachedPart(cache, url, buf) {
+  if (!cache) return;
+  try {
+    await cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } }));
+  } catch {}
+}
+
+/** 单段 Range 请求（默认 4MB），带「卡住」看门狗 */
+function fetchSeg(url, start, end, onBytes) {
   return new Promise((resolve, reject) => {
     let xhr;
+    try { xhr = new XMLHttpRequest(); } catch { return reject(new Error('这个浏览器不支持 XMLHttpRequest')); }
+    let settled = false;
+    let lastSeen = 0;
+    let lastMoveAt = Date.now();
+    let timer = null;
+    const fail = (msg, code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearInterval(timer);
+      try { xhr.abort(); } catch {}
+      const err = new Error(msg);
+      if (code) err.code = code;
+      reject(err);
+    };
     try {
-      xhr = new XMLHttpRequest();
-    } catch {
-      return reject(new Error('这个浏览器不支持 XMLHttpRequest'));
+      xhr.open('GET', url, true);
+      xhr.responseType = 'arraybuffer';
+      xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
+    } catch (e) {
+      return reject(new Error('分片请求发不出去：' + ((e && e.message) || e)));
     }
+    xhr.onprogress = (e) => {
+      if (!e || !e.loaded) return;
+      if (e.loaded !== lastSeen) { lastSeen = e.loaded; lastMoveAt = Date.now(); }
+      onBytes && onBytes(e.loaded);
+    };
+    xhr.onload = () => {
+      if (settled) return;
+      const buf = xhr.response;
+      if (!buf || !buf.byteLength) return fail(`分片下载失败（HTTP ${xhr.status}）`);
+      // 服务器忽略了 Range（返回 200 整包）：这一段拿到的不是我们要的区间
+      if (xhr.status === 200 && start > 0) return fail('服务器不支持 Range', 'NO_RANGE');
+      settled = true;
+      if (timer) clearInterval(timer);
+      resolve(buf);
+    };
+    xhr.onerror = () => fail('分片下载中断（网络错误）');
+    timer = setInterval(() => {
+      if (settled) return;
+      if (Date.now() - lastMoveAt > DOWNLOAD_STALL_MS) {
+        fail(`分片下载卡住了（${Math.round(DOWNLOAD_STALL_MS / 1000)} 秒没有进度）`);
+      }
+    }, 2000);
+    try { xhr.send(); } catch (e) { fail('分片下载启动失败：' + ((e && e.message) || e)); }
+  });
+}
+
+/** 整片下载（服务器不支持 Range 时的退路） */
+function fetchWhole(url, onBytes) {
+  return new Promise((resolve, reject) => {
+    let xhr;
+    try { xhr = new XMLHttpRequest(); } catch { return reject(new Error('这个浏览器不支持 XMLHttpRequest')); }
     let settled = false;
     let lastSeen = 0;
     let lastMoveAt = Date.now();
@@ -267,18 +351,11 @@ function fetchPart(url, onBytes) {
       try { xhr.abort(); } catch {}
       reject(new Error(msg));
     };
-    try {
-      xhr.open('GET', url, true);
-      xhr.responseType = 'arraybuffer';
-    } catch (e) {
-      return reject(new Error('分片请求发不出去：' + ((e && e.message) || e)));
-    }
+    try { xhr.open('GET', url, true); xhr.responseType = 'arraybuffer'; }
+    catch (e) { return reject(new Error('分片请求发不出去：' + ((e && e.message) || e))); }
     xhr.onprogress = (e) => {
       if (!e || !e.loaded) return;
-      if (e.loaded !== lastSeen) {
-        lastSeen = e.loaded;
-        lastMoveAt = Date.now();
-      }
+      if (e.loaded !== lastSeen) { lastSeen = e.loaded; lastMoveAt = Date.now(); }
       onBytes && onBytes(e.loaded);
     };
     xhr.onload = () => {
@@ -292,74 +369,129 @@ function fetchPart(url, onBytes) {
     xhr.onerror = () => fail('分片下载中断（网络错误）');
     timer = setInterval(() => {
       if (settled) return;
-      if (Date.now() - lastMoveAt > DOWNLOAD_STALL_MS) {
-        fail(`分片下载卡住了（${Math.round(DOWNLOAD_STALL_MS / 1000)} 秒没有进度）`);
-      }
+      if (Date.now() - lastMoveAt > DOWNLOAD_STALL_MS) fail('分片下载卡住了');
     }, 2000);
-    try {
-      xhr.send();
-    } catch (e) {
-      fail('分片下载启动失败：' + ((e && e.message) || e));
-    }
+    try { xhr.send(); } catch (e) { fail('分片下载启动失败'); }
   });
+}
+
+/** 把一组任务按并发上限跑完 */
+async function runPool(tasks, limit) {
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      const i = cursor++;
+      await tasks[i]();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, () => worker()));
 }
 
 /**
  * 并行拉全部分片再拼起来。
- * 为什么并发 3 路：分片本来就是给「单文件 25MiB」让路的，顺手把下载也变快了；
- * 每片独立重试，某一片失败不会让前面下的白费。
+ * 每片先查分片存档，命中就不走网络；没命中就把它切成 4MB 段并发拉，下完立刻存档。
  */
 async function downloadParts(m, onProgress) {
   const n = Number(m.parts);
   const total = Number(m.size);
+  const partBytes = Number(m.partBytes) || Math.ceil(total / n);
+  const sizeOf = (i) => Math.min(partBytes, total - i * partBytes);
+
   const loaded = new Array(n).fill(0);
+  const want = Array.from({ length: n }, (_, i) => sizeOf(i));
   const bufs = new Array(n).fill(null);
   const emit = () => {
     localState.loaded = loaded.reduce((a, b) => a + b, 0);
     localState.total = total;
     onProgress && onProgress({ phase: 'loading', loaded: localState.loaded, total });
   };
+
+  const cache = await openPartsCache();
+
+  // 先扫一遍存档，命中的直接算已下载（进度条不会从 0 开始骗人）
+  const urls = Array.from({ length: n }, (_, i) => new URL(`../asr/model.part${i + 1}`, import.meta.url).href);
+  await Promise.all(
+    urls.map(async (u, i) => {
+      const hit = await readCachedPart(cache, u, want[i]);
+      if (hit) { bufs[i] = hit; loaded[i] = hit.byteLength; }
+    })
+  );
   emit();
 
-  const one = async (i) => {
-    const url = new URL(`../asr/model.part${i + 1}`, import.meta.url).href;
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const buf = await fetchPart(url, (got) => {
-          loaded[i] = got;
-          emit();
-        });
-        bufs[i] = buf;
-        loaded[i] = buf.byteLength;
-        emit();
-        return;
-      } catch (e) {
-        lastErr = e;
-        loaded[i] = 0;
-        emit();
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-      }
-    }
-    throw lastErr || new Error('分片下载失败');
-  };
+  const tasks = [];
+  for (let i = 0; i < n; i++) {
+    if (bufs[i]) continue;
+    const url = urls[i];
+    const size = want[i];
+    const segCount = Math.max(1, Math.ceil(size / SEG_BYTES));
+    const segBufs = new Array(segCount).fill(null);
+    const segLoaded = new Array(segCount).fill(0);
 
-  // 3 路并发
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < n) {
-      const i = cursor++;
-      await one(i);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(3, n) }, () => worker()));
+    // 一片内部的分段任务
+    const partTask = async () => {
+      const segTasks = [];
+      for (let s = 0; s < segCount; s++) {
+        const start = s * SEG_BYTES;
+        const end = Math.min(start + SEG_BYTES, size) - 1;
+        segTasks.push(async () => {
+          let lastErr = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const buf = await fetchSeg(url, start, end, (got) => {
+                segLoaded[s] = got;
+                loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
+                emit();
+              });
+              segBufs[s] = buf;
+              segLoaded[s] = buf.byteLength;
+              loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
+              emit();
+              return;
+            } catch (e) {
+              lastErr = e;
+              if (e && e.code === 'NO_RANGE') throw e;   // 不支持 Range 就别重试了
+              segLoaded[s] = 0;
+              loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
+              emit();
+              if (attempt < 2) await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            }
+          }
+          throw lastErr || new Error('分片下载失败');
+        });
+      }
+      await runPool(segTasks, SEG_CONCURRENCY);
+
+      // 拼这一片
+      const out = new Uint8Array(size);
+      let off = 0;
+      for (const b of segBufs) { out.set(new Uint8Array(b), off); off += b.byteLength; }
+      if (off !== size) throw new Error(`分片 ${i + 1} 拼接不完整（${off}/${size}）`);
+      bufs[i] = out.buffer;
+      await saveCachedPart(cache, url, out.buffer);
+    };
+
+    tasks.push(async () => {
+      try {
+        await partTask();
+      } catch (e) {
+        if (e && e.code === 'NO_RANGE') {
+          // 服务器完全不认 Range：退回整片下载（慢，但能用）
+          const buf = await fetchWhole(url, (got) => { loaded[i] = got; emit(); });
+          bufs[i] = buf;
+          await saveCachedPart(cache, url, buf);
+          return;
+        }
+        throw e;
+      }
+    });
+  }
+
+  // 分片之间也限制在同一个并发池里，避免 3×4 段把手机打满
+  await runPool(tasks, 2);
 
   const out = new Uint8Array(total);
   let off = 0;
-  for (const b of bufs) {
-    out.set(new Uint8Array(b), off);
-    off += b.byteLength;
-  }
+  for (const b of bufs) { out.set(new Uint8Array(b), off); off += b.byteLength; }
   if (off !== total) throw new Error(`分片拼接失败（${off} / ${total} 字节）`);
   localState.loaded = total;
   localState.total = total;
