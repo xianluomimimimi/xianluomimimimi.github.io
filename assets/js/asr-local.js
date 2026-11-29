@@ -38,6 +38,77 @@ const CREATE_TIMEOUT_MS = 120000;  // 解压 48MB + 起 WASM，慢机器也要�
 /** 首次需要下载的模型体积（MB），只用于文案 */
 export const MODEL_MB = 47;
 
+/* 模型只认 16kHz。这是硬约束，不是建议值。 */
+export const ASR_RATE = 16000;
+
+/* ---------------- 采样率归一 ----------------
+
+   为什么必须自己重采样（踩过，代价很大）：
+   模型是 16k 训练的，而手机的 AudioContext 常见是 48k。万一抓音频的上下文中途
+   被重建（我们确实会在「测不到声音」时按硬件采样率重建一次），frames 里就会
+   一半 16k、一半 48k，喂给识别器只有两种结果：
+     · 整段乱码（听起来像日语、但完全是别的词）
+     · 干脆一个字都不出
+   vosk-browser 的 worker 发现「这块音频的采样率和识别器不一致」时，会**重建识别器**，
+   前面已经解过的音频直接丢掉 —— 表现就是「只识别出句末两三个词」。
+   所以音频在进入 frames 之前就统一成 16k，识别器永远按 16k 建，
+   重启上下文、换设备、换浏览器都不会再错配。
+*/
+
+/** 流式线性插值重采样器：跨块保持相位，输出恒定 toRate */
+export function createResampler(fromRate, toRate = ASR_RATE) {
+  const from = Math.max(1, Math.round(fromRate) || toRate);
+  const to = Math.max(1, Math.round(toRate) || ASR_RATE);
+  if (from === to) return { push: (chunk) => chunk, ratio: 1 };
+
+  const step = from / to;
+  let buf = new Float32Array(0);   // 还没消费完的输入
+  let pos = 0;                     // 下一个输出点在 buf 里的位置（浮点）
+  return {
+    ratio: step,
+    push(chunk) {
+      if (!chunk || !chunk.length) return new Float32Array(0);
+      const merged = new Float32Array(buf.length + chunk.length);
+      merged.set(buf, 0);
+      merged.set(chunk, buf.length);
+      buf = merged;
+      const out = [];
+      while (pos + 1 < buf.length) {
+        const i = pos | 0;
+        const frac = pos - i;
+        out.push(buf[i] * (1 - frac) + buf[i + 1] * frac);
+        pos += step;
+      }
+      const drop = Math.floor(pos);
+      if (drop > 0) {
+        buf = buf.slice(drop);
+        pos -= drop;
+      }
+      return Float32Array.from(out);
+    }
+  };
+}
+
+/** 整段重采样到 16k */
+export function resampleTo16k(pcm, fromRate) {
+  const from = Math.round(fromRate) || ASR_RATE;
+  if (from === ASR_RATE || !pcm || !pcm.length) return pcm;
+  return createResampler(from, ASR_RATE).push(pcm);
+}
+
+/**
+ * 前后各垫一段静音（秒）。返回新数组，不改原数组。
+ * 见 recognizeFloat32 里的说明：短音频尾巴被切掉时，Kaldi 不会吐 final。
+ */
+function padEdges(pcm, headSec = 0, tailSec = 0, rate = ASR_RATE) {
+  const h = Math.max(0, Math.round(headSec * rate));
+  const t = Math.max(0, Math.round(tailSec * rate));
+  if (!h && !t) return pcm;
+  const out = new Float32Array(pcm.length + h + t);
+  out.set(pcm, h);
+  return out;
+}
+
 /* ---------------- 状态 ---------------- */
 
 export const localState = {
@@ -321,11 +392,10 @@ function fetchSeg(url, start, end, onBytes) {
       if (settled) return;
       const buf = xhr.response;
       if (!buf || !buf.byteLength) return fail(`分片下载失败（HTTP ${xhr.status}）`);
-      // 服务器忽略了 Range（返回 200 整包）：这一段拿到的不是我们要的区间
-      if (xhr.status === 200 && start > 0) return fail('服务器不支持 Range', 'NO_RANGE');
       settled = true;
       if (timer) clearInterval(timer);
-      resolve(buf);
+      // 只有 206 才是真给了这一区间；200 = 服务器忽略 Range，把整包塞回来了
+      resolve({ buf, partial: xhr.status === 206 });
     };
     xhr.onerror = () => fail('分片下载中断（网络错误）');
     timer = setInterval(() => {
@@ -422,6 +492,52 @@ async function downloadParts(m, onProgress) {
   );
   emit();
 
+  const concat = () => {
+    const all = new Uint8Array(total);
+    let p = 0;
+    for (const b of bufs) { all.set(new Uint8Array(b), p); p += b.byteLength; }
+    if (p !== total) throw new Error(`分片拼接失败（${p} / ${total} 字节）`);
+    localState.loaded = total;
+    localState.total = total;
+    onProgress && onProgress({ phase: 'loading', loaded: total, total });
+    return all.buffer;
+  };
+
+  /* 有没有 Range 支持，先探一次：拿第一个「还没存档」的分片只请求 1KB。
+     WorkBuddy 托管那条会忽略 Range（照样回 200 + 整个 16MB），
+     不先探的话每个 4MB 段都要白下 16MB。 */
+  const firstMissing = Array.from({ length: n }, (_, i) => i).find((i) => !bufs[i]);
+  let ranged = true;
+  if (firstMissing !== undefined) {
+    try {
+      const probe = await fetchSeg(urls[firstMissing], 0, 1023, null);
+      ranged = probe.partial;
+      if (!ranged && probe.buf.byteLength === want[firstMissing]) {
+        // 整包正好是这一片，收下不浪费
+        bufs[firstMissing] = probe.buf;
+        loaded[firstMissing] = probe.buf.byteLength;
+        emit();
+        await saveCachedPart(cache, urls[firstMissing], probe.buf);
+      }
+    } catch {
+      ranged = true;   // 探测失败就按支持 Range 走，后面每段还有 3 次重试
+    }
+  }
+
+  if (!ranged) {
+    // 服务器不认 Range：整片下载，仍然 3 路并发，下完一片存一片
+    const todo = Array.from({ length: n }, (_, i) => i).filter((i) => !bufs[i]);
+    await runPool(
+      todo.map((i) => async () => {
+        const buf = await fetchWhole(urls[i], (got) => { loaded[i] = got; emit(); });
+        bufs[i] = buf;
+        await saveCachedPart(cache, urls[i], buf);
+      }),
+      SEG_CONCURRENCY
+    );
+    return concat();
+  }
+
   const tasks = [];
   for (let i = 0; i < n; i++) {
     if (bufs[i]) continue;
@@ -439,19 +555,24 @@ async function downloadParts(m, onProgress) {
         let lastErr = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            const buf = await fetchSeg(url, start, end, (got) => {
+            const r = await fetchSeg(url, start, end, (got) => {
               segLoaded[s] = got;
               loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
               emit();
             });
-            segBufs[s] = buf;
-            segLoaded[s] = buf.byteLength;
+            if (!r.partial) {
+              const e = new Error('服务器不支持 Range');
+              e.code = 'NO_RANGE';
+              throw e;
+            }
+            segBufs[s] = r.buf;
+            segLoaded[s] = r.buf.byteLength;
             loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
             emit();
             return;
           } catch (e) {
             lastErr = e;
-            if (e && e.code === 'NO_RANGE') throw e;   // 服务器不认 Range，交给外层退路
+            if (e && e.code === 'NO_RANGE') throw e;
             segLoaded[s] = 0;
             loaded[i] = segLoaded.reduce((a, b) => a + b, 0);
             emit();
@@ -470,20 +591,17 @@ async function downloadParts(m, onProgress) {
     await runPool(tasks, SEG_CONCURRENCY);
   } catch (e) {
     if (e && e.code === 'NO_RANGE') {
-      // 服务器完全不认 Range：逐片整包下载（慢，但能用）
-      for (let i = 0; i < n; i++) {
-        if (bufs[i]) continue;
-        const buf = await fetchWhole(urls[i], (got) => { loaded[i] = got; emit(); });
-        bufs[i] = buf;
-        await saveCachedPart(cache, urls[i], buf);
-      }
-      const outAll = new Uint8Array(total);
-      let o2 = 0;
-      for (const b of bufs) { outAll.set(new Uint8Array(b), o2); o2 += b.byteLength; }
-      localState.loaded = total;
-      localState.total = total;
-      onProgress && onProgress({ phase: 'loading', loaded: total, total });
-      return outAll.buffer;
+      // 中途才发现不支持 Range：退回整片并发下载
+      const todo = Array.from({ length: n }, (_, i) => i).filter((i) => !bufs[i]);
+      await runPool(
+        todo.map((i) => async () => {
+          const buf = await fetchWhole(urls[i], (got) => { loaded[i] = got; emit(); });
+          bufs[i] = buf;
+          await saveCachedPart(cache, urls[i], buf);
+        }),
+        SEG_CONCURRENCY
+      );
+      return concat();
     }
     throw e;
   }
@@ -500,14 +618,7 @@ async function downloadParts(m, onProgress) {
     await saveCachedPart(cache, url, out.buffer);
   }
 
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const b of bufs) { out.set(new Uint8Array(b), off); off += b.byteLength; }
-  if (off !== total) throw new Error(`分片拼接失败（${off} / ${total} 字节）`);
-  localState.loaded = total;
-  localState.total = total;
-  onProgress && onProgress({ phase: 'loading', loaded: total, total });
-  return out.buffer;
+  return concat();
 }
 
 async function downloadRanged(onProgress) {
@@ -829,26 +940,42 @@ export function buildGrammar(texts = []) {
 }
 
 /**
- * 识别结果和「预期文本」的贴合度（0~1）：只看假名，按 LCS 覆盖率算。
- * 用来判断「词表约束这次是不是真的听对了」，不对就退回无约束识别。
+ * 识别结果和「预期文本」的贴合度（0~1）。
+ * 两条轨道取高：假名轨（读音）和文字轨（汉字也算）。
+ * 为什么要文字轨：词表里给了「教育学」，模型的输出就可能直接是汉字
+ * 「教育学」——只按假名比会把完全正确的识别算成 0 分贴合度。
+ * 为什么要假名轨：同一句话可能一边出汉字、一边出假名，读音才是真正的判据。
+ * 用来判断「这次是不是真听对了」，所以两边取最大值最稳。
  */
 export function kanaCoverage(spoken, expectList = []) {
-  const a = kanaSeq(spoken);
-  if (!a) return 0;
+  const aK = kanaSeq(spoken);
+  const aT = charSeq(spoken);
+  if (!aK && !aT) return 0;
   let best = 0;
   for (const e of expectList) {
-    const b = kanaSeq(e);
-    if (!b) continue;
-    const hit = lcsLen(a, b);
-    /* 分母取两者的较长者：只读到半句、或者词表把句子听成残缺的一串，
-       都不能算「贴合」。只用 expect 长度当分母会给残缺结果虚高的分。 */
-    best = Math.max(best, hit / Math.max(1, Math.max(a.length, b.length)));
+    const bK = kanaSeq(e);
+    const bT = charSeq(e);
+    if (aK && bK) {
+      const hit = lcsLen(aK, bK);
+      /* 分母取两者的较长者：只读到半句、或者词表把句子听成残缺的一串，
+         都不能算「贴合」。只用 expect 长度当分母会给残缺结果虚高的分。 */
+      best = Math.max(best, hit / Math.max(1, Math.max(aK.length, bK.length)));
+    }
+    if (aT && bT) {
+      const hit = lcsLen(aT, bT);
+      best = Math.max(best, hit / Math.max(1, Math.max(aT.length, bT.length)));
+    }
   }
   return Math.min(1, best);
 }
 
 function kanaSeq(s) {
   return toHiragana(stripPunct(s)).replace(/[^ぁ-ゖーa-z0-9]/g, '');
+}
+
+/* 文字轨：保留汉字和假名（片假名先转平假名），去掉标点、空白、英文数字 */
+function charSeq(s) {
+  return toHiragana(stripPunct(s)).replace(/[^\u3041-\u3096\u4e00-\u9fff々ー]/g, '');
 }
 
 function lcsLen(a, b) {
@@ -961,11 +1088,21 @@ export function conditionPcm(pcm, sampleRate = 16000) {
  * @param {{grammar?: string, timeoutMs?: number}} opts grammar 是 JSON 数组字符串，限定词表能显著提高小模型准确率
  * @returns {Promise<string>}
  */
-export async function recognizeFloat32(pcm, sampleRate = 16000, { grammar, timeoutMs = 20000 } = {}) {
+export async function recognizeFloat32(pcm, sampleRate = ASR_RATE, { grammar, timeoutMs = 20000 } = {}) {
   const m = await ensureReady();
   if (!pcm || !pcm.length) return '';
 
-  const shaped = conditionPcm(pcm, sampleRate);
+  /* 传进来的音频一律先归一到 16k：识别器按 16k 建，音频也必须是 16k，
+     否则 worker 会重建识别器并把已经解过的东西全丢掉（见文件顶部说明）。 */
+  const rate = Math.round(sampleRate) || ASR_RATE;
+  const src = resampleTo16k(pcm, rate);
+
+  /* 两头各垫一点静音：Kaldi 的端点要靠「静音」才会把最后一个词收进 final。
+     单词这种零点几秒的短音频，尾巴直接切断时经常一个 result 都等不到，
+     表现就是「明明读了两遍，却说没识别出来」。垫 0.1s + 0.35s 是纯增益。
+     注意必须垫在 conditionPcm **之后**——它的端点检测会把静音裁掉。 */
+  const shaped = conditionPcm(src, ASR_RATE);
+  const padded = padEdges(shaped.pcm, 0.1, 0.35);
 
   /* 冷启动竞态：worker 里创建识别器是异步的，刚发完 create 就把音频塞过去，
      音频会先到、识别器还没进 map，worker 直接「Not ready」丢掉整段音频，
@@ -975,9 +1112,9 @@ export async function recognizeFloat32(pcm, sampleRate = 16000, { grammar, timeo
      第三次换成**原始音频**再试：整形对绝大多数录音是加分，但万一某段录音被裁坏了
      （比如整句都很轻，端点判断把它裁成一小截），原始音频还有机会救回来。 */
   const tries = [
-    { data: shaped.pcm, rate: shaped.rate, wait: 0, tag: 'shaped' },
-    { data: shaped.pcm, rate: shaped.rate, wait: 250, tag: 'shaped-retry' },
-    { data: pcm, rate: sampleRate, wait: 700, tag: 'raw' }
+    { data: padded, rate: ASR_RATE, wait: 0, tag: 'shaped' },
+    { data: padded, rate: ASR_RATE, wait: 250, tag: 'shaped-retry' },
+    { data: src, rate: ASR_RATE, wait: 700, tag: 'raw' }
   ];
   /* 带词表时解码是强约束的，同一段音频重跑结果基本一样，
      所以只需「整形音频 → 原始音频」两次；少一次重试就少一半等待时间。 */
@@ -998,19 +1135,28 @@ export async function recognizeFloat32(pcm, sampleRate = 16000, { grammar, timeo
  * 坑：worker 会 transfer 掉传进去的 buffer，所以每次都要传副本，
  * 否则上层留着的录音会变成全 0，后面兜底的整段识别就废了。
  */
-export async function beginStream({ grammar = null, sampleRate = 16000 } = {}) {
+export async function beginStream({ grammar = null, sampleRate = ASR_RATE } = {}) {
   const m = await ensureReady();
-  const sr = Math.round(sampleRate) || 16000;
+  /* 识别器固定按 16k 建：音频侧由下面的 feed 统一重采样到 16k。
+     以前这里用调用方传进来的采样率（可能是 48k），一旦中途换了上下文，
+     worker 会悄悄重建识别器，前半段音频直接丢 —— 就是「只听到句末两个词」。 */
+  const sr = ASR_RATE;
   let rec = null;
+  let grammarOk = !!grammar;
   try {
     rec = grammar ? new m.KaldiRecognizer(sr, grammar) : new m.KaldiRecognizer(sr);
-  } catch {
+  } catch (e) {
+    grammar = null;
+    grammarOk = false;
+    localState.lastError = '词表建不起来，退化成自由解码：' + ((e && e.message) || e);
     rec = new m.KaldiRecognizer(sr);
   }
   const parts = [];
   let fed = 0;
   let closed = false;
   let onFinal = null;
+  let rsRate = ASR_RATE;
+  let rs = null;   // 输入采样率变化时换一个重采样器（输出永远是 16k）
 
   const flushFinal = () => {
     const f = onFinal;
@@ -1031,15 +1177,22 @@ export async function beginStream({ grammar = null, sampleRate = 16000 } = {}) {
     get fedFrames() {
       return fed;
     },
-    /* rate 允许逐帧覆盖：上层在「测不到声音」时会把 AudioContext 按硬件采样率重建，
-       采样率可能从 16000 变成 48000。如果这里写死创建时的 sr，
-       重建之后每帧都会按错误采样率换算，识别结果就是空的。 */
+    /** 词表是不是真的用上了（false = 建不起来，退成自由解码） */
+    grammarOk,
+    /* 上层传进来的每帧音频可能是任意采样率（16k / 44.1k / 48k，中途还可能从 16k
+       变成硬件采样率）。这里就地归一成 16k 再喂，识别器不用重建，音频也不会串味。 */
     feed(frame, rate) {
       if (closed || !frame || !frame.length) return;
       fed++;
-      const r = Math.round(rate) || sr;
+      const r = Math.round(rate) || ASR_RATE;
+      let data = frame;
+      if (r !== ASR_RATE) {
+        if (!rs || rsRate !== r) { rsRate = r; rs = createResampler(r, ASR_RATE); }
+        data = rs.push(frame);
+        if (!data.length) return;
+      }
       try {
-        rec.acceptWaveformFloat(new Float32Array(frame), r);
+        rec.acceptWaveformFloat(new Float32Array(data), ASR_RATE);
       } catch {}
     },
     finish(timeoutMs = 5000) {

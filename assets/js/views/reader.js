@@ -496,6 +496,19 @@ export function mountReader(panel, ctx, settings) {
       return;
     }
 
+    /* 识别文本和这句差得太远（贴合度 < 0.2）：不拿它打分。
+       小模型偶尔会把一句日语听成完全不相干的词（以前就出现过
+       「教育学」听成「じゃあ行こか骨格」这种），那时给 0 分、还把
+       「读成了 XX」摆出来，只会让人以为自己读错了。
+       门槛放到 0.2 而不是更高：只读了半句（贴合度 0.3 左右）仍应照常打分，
+       那确实读得不完整，得让人看见缺了多少。 */
+    if (res.asrOk && res.transcript && typeof res.coverage === 'number' && res.coverage < 0.2) {
+      res.unclearText = res.transcript;
+      res.transcript = '';
+      res.asrOk = false;
+      res.reason = 'local-no-result';
+    }
+
     if (!res.asrOk) {
       const wasLocal = res.engine === 'local';
       const serviceDown = [
@@ -516,7 +529,8 @@ export function mountReader(panel, ctx, settings) {
       }
 
       if (heardYou || serviceDown) {
-        showAsrBanner('unavailable');
+        /* 只是「这次没听准」就别挂「浏览器不支持识别」的横幅，那是两回事 */
+        if (!res.unclearText) showAsrBanner('unavailable');
 
         const tNow = targets[idx];
         const ac = res.vad
@@ -535,11 +549,15 @@ export function mountReader(panel, ctx, settings) {
 
         if (ac) {
           liveText.innerHTML = wasLocal
-            ? '<span class="ph">听到了，但离线模型这次没出结果（已按录音节奏评估）</span>'
+            ? '<span class="ph">这次离线识别没把握（已按录音节奏评估）</span>'
             : '<span class="ph">听到了，但浏览器没转成文字（已按录音节奏评估）</span>';
           resultBox.innerHTML =
             `<div class="acc-note">${
-              wasLocal ? '这次离线识别没有返回文字' : '这个浏览器没有做日语语音识别' + (serviceDown ? '（连不上识别服务）' : '')
+              res.unclearText
+                ? `离线模型这次听到的是「<b style="font-family:var(--font-jp)">${esc(res.unclearText)}</b>」，和这句差得太远，不敢拿它打分`
+                : wasLocal
+                  ? '这次离线识别没有返回文字'
+                  : '这个浏览器没有做日语语音识别' + (serviceDown ? '（连不上识别服务）' : '')
             }，这次按你录音的<b>时长和停顿</b>评估流利度和完整度；逐字准确度算不了。</div>` +
             localFailNote +
             resultHTML(ac) +

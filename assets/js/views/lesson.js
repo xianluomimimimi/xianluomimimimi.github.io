@@ -2,7 +2,7 @@
 
 import { getLesson, lessonTargets, lessonScript, vocabCount } from '../../data/textbook.js';
 import { tts, startReading } from '../speech.js';
-import { ensureReady as ensureLocalAsr, isLocalAsrSupported, localState, buildGrammar, MODEL_MB } from '../asr-local.js';
+import { ensureReady as ensureLocalAsr, isLocalAsrSupported, localState, buildGrammar, kanaCoverage, MODEL_MB } from '../asr-local.js';
 import { scoreReading } from '../scoring.js';
 import { getSettings } from '../store.js';
 import { esc, toast, scoreColor } from '../ui.js';
@@ -10,6 +10,27 @@ import { mountReader, ICON_MIC, ICON_SPEAK } from './reader.js';
 
 /* 单词朗读：文件播不出来、设备又没日语语音时给个明话，别静默失败 */
 let warnedNoAudio = false;
+
+/**
+ * 这一课所有单词（汉字写法 + 假名写法）。
+ *
+ * 单词跟读的词表**不能只放目标词**：只给一个候选时，解码器没有别的选择，
+ * 任何一段有点人声的录音都会被「凑」成那个词，分数永远接近满分 ——
+ * 这正是「不是最高分就是十几分」里「最高分」那一半的来源。
+ * 把整课单词都放进去，模型才有得选：读歪了会听成同课里音近的词，
+ * 或者干脆一个都不像，这样分数才有区分度。
+ */
+function lessonVocabTexts(lesson) {
+  const out = [];
+  for (const g of lesson.vocab || []) {
+    for (const it of g.items || []) {
+      if (it.jp) out.push(it.jp);
+      if (it.kana) out.push(it.kana);
+    }
+  }
+  return out;
+}
+
 function speakWord(text, rate) {
   tts.speak(text, { rate }).then((ok) => {
     if (ok === false && !warnedNoAudio) {
@@ -257,7 +278,7 @@ function mountVocab(panel, lesson, settings) {
 
     const s = startReading({
       local,
-      grammar: local ? buildGrammar([w.jp, w.kana]) : null,
+      grammar: local ? buildGrammar(lessonVocabTexts(lesson)) : null,
       expect: [w.jp, w.kana],
       maxMs: 6000,
       silenceMs: 1000,
@@ -283,15 +304,38 @@ function mountVocab(panel, lesson, settings) {
       return;
     }
 
+    /* 识别结果和这个词差得太远（假名贴合度 < 0.4）：当成「没听准」，不打分。
+       单词只有两三个音，小模型偶尔会听成完全不相干的词，那时给 0 分并写
+       「读错：教育学 读成了 じゃあ行こか骨格」，只会让人以为自己读错了。 */
+    if (res.transcript && typeof res.coverage === 'number' && res.coverage < 0.4) {
+      res.unclearText = res.transcript;
+      /* 听到的如果是**同课里另一个词**，那不是「没听清」，是真的说了别的词
+         （或者把这个词读成了那个词）。这两种情况的提示语不该一样。 */
+      const alt = lessonVocabTexts(lesson).find(
+        (t) => t !== w.jp && t !== w.kana && kanaCoverage(res.transcript, [t]) >= 0.9
+      );
+      res.altWord = alt || null;
+      res.transcript = '';
+      res.asrOk = false;
+    }
+
     if (!res.asrOk || !res.transcript) {
       paint(`<div class="mark-box">
         <div class="label">这个词没识别出来</div>
         <div class="tip">${
-          res.noInput
-            ? '麦克风没收到声音，靠近一点再说；手机请用 Chrome / Edge 打开。'
-            : res.reason === 'mic-denied'
-              ? '没拿到麦克风权限，请在地址栏左边的锁里允许麦克风。'
-              : '单个词比整句更难识别，可以连着读两遍，或者回到「课文跟读」练整句。'
+          res.altWord
+            ? `这次听到的是「<b style="font-family:var(--font-jp)">${esc(res.altWord)}</b>」，和「${esc(
+                w.jp
+              )}」是两个词。是不是读串了，或者这个词的某个音被吞掉了？再读一次试试。`
+            : res.unclearText
+            ? `这次听到的是「<b style="font-family:var(--font-jp)">${esc(res.unclearText)}</b>」，和「${esc(
+                w.jp
+              )}」差得太远，多半是没听清，不是读错。再读一次试试。`
+            : res.noInput
+              ? '麦克风没收到声音，靠近一点再说；手机请用 Chrome / Edge 打开。'
+              : res.reason === 'mic-denied'
+                ? '没拿到麦克风权限，请在地址栏左边的锁里允许麦克风。'
+                : '单个词比整句更难识别，可以连着读两遍，或者回到「课文跟读」练整句。'
         }</div>
         <div class="replay"><button class="btn-ghost" data-wp="retry">再读一次</button>
           <button class="btn-ghost" data-wp="play">听示范</button></div>

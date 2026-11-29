@@ -341,7 +341,12 @@ function mountChat(panel, scene, settings) {
       micBtn.title = '取消录音';
       dictSession = startReading({
         local,
+        /* 对话是自由说话，不拿剧本词表去框它。
+           以前这里传了 buildGrammar(stepTexts())，解码器被限死在这几句的词里，
+           遇到剧本外的说法就会「跳过听不懂的开头、只把句末几个词对上」，
+           于是识别结果总是半截。改成 faithful：先自由解码听全，再用词表兜底。 */
         grammar: local ? buildGrammar(stepTexts()) : null,
+        mode: 'faithful',
         expect: stepTexts(),
         maxMs: 12000,
         silenceMs: 1500,
@@ -352,9 +357,14 @@ function mountChat(panel, scene, settings) {
       const res = await dictSession.result;
       dictSession = null;
 
-      if (res.transcript) {
+      /* 贴合度太低就当没听清：与其把一句完全不相干的话塞进输入框，
+         不如让人再说一次（或者直接点上面的提示句）。 */
+      const lowCov = typeof res.coverage === 'number' && res.coverage < 0.35;
+      if (res.transcript && !lowCov) {
         input.value = res.transcript;
         input.focus();
+      } else if (lowCov) {
+        toast('没听清，再说一次，或者点上面的提示句');
       } else if (res.noInput) {
         toast('麦克风没收到声音，换个浏览器或去设置里自检');
       } else if (res.reason === 'local-no-result') {

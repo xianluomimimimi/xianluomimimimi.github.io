@@ -1,6 +1,7 @@
 /* 语音能力：朗读（TTS）、录音 + 静音检测（VAD）、浏览器识别（ASR，自动降级） */
 
 import { AUDIO } from '../data/audio-manifest.js';
+import { createResampler, ASR_RATE } from './asr-local.js';
 
 /* ---------------- TTS ---------------- */
 
@@ -407,7 +408,11 @@ export function startReading({
   silenceMs = 2200,
   local = false,
   grammar = null,
-  expect = null
+  expect = null,
+  /* guided  = 词表约束优先（跟读、单词：本来就知道要说哪句，约束能提准确率）
+     faithful= 自由解码优先（对话：用户可能说任何话，词表约束反而会把开头「框」掉，
+               只吐句末几个词就是它的典型症状），词表只在兜底时用一次 */
+  mode = 'guided'
 } = {}) {
   let stopped = false;
   let cancelled = false;   // 用户主动取消：不识别、不评分、不写记录
@@ -485,19 +490,29 @@ export function startReading({
       let streamRec = null;
       let fedFrames = 0;
       /* frames 在多次挂载之间共享：下面「按硬件采样率重建上下文」时，
-         脚本节点要重新挂到新上下文上，已经收到的音频不能丢。 */
+         脚本节点要重新挂到新上下文上，已经收到的音频不能丢。
+         注意 frames 里存的**永远是 16k**：每帧进来先重采样再入队。
+         否则重建之后数组里一半 16k、一半 48k，识别器会整段听错或直接吐空。 */
       const frames = [];
+      let capRate = 0;
+      let capRes = null;
       const startCapture = (c) => {
         if (!local || !c || !c.createScriptProcessor) return;
         try {
-          const sp = c.createScriptProcessor(4096, 1, 1);
+          const sp = c.createScriptProcessor(2048, 1, 1);
           sp.onaudioprocess = (e) => {
             if (stopped) return;
             const ch = e.inputBuffer.getChannelData(0);
-            frames.push(new Float32Array(ch));
-            /* 采样率逐帧告诉识别器（见 asr-local.js feed 的注释） */
+            const rate = Math.round(c.sampleRate) || ASR_RATE;
+            if (!capRes || capRate !== rate) {
+              capRate = rate;
+              capRes = createResampler(rate, ASR_RATE);
+            }
+            const f16 = capRes.push(ch);
+            if (!f16 || !f16.length) return;
+            frames.push(f16);
             if (streamRec && fedFrames < frames.length) {
-              streamRec.feed(frames[fedFrames], c.sampleRate);
+              streamRec.feed(frames[fedFrames], ASR_RATE);
               fedFrames++;
             }
           };
@@ -506,7 +521,7 @@ export function startReading({
           c.createMediaStreamSource(stream).connect(sp);
           sp.connect(muteGain);
           muteGain.connect(c.destination);
-          localAudio = { frames, rate: c.sampleRate, node: sp };
+          localAudio = { frames, rate: ASR_RATE, node: sp };
         } catch {
           localAudio = null;
         }
@@ -514,14 +529,14 @@ export function startReading({
       startCapture(ctx);
       if (local && ctx) {
         import('./asr-local.js')
-          .then((mod) => mod.beginStream({ grammar: grammar || null, sampleRate: ctx.sampleRate }))
+          .then((mod) => mod.beginStream({ grammar: mode === 'faithful' ? null : grammar || null }))
           .then((rec) => {
             if (stopped || !localAudio) {
               rec.abort();
               return;
             }
             streamRec = rec;
-            for (; fedFrames < frames.length; fedFrames++) rec.feed(frames[fedFrames], localAudio.rate);
+            for (; fedFrames < frames.length; fedFrames++) rec.feed(frames[fedFrames], ASR_RATE);
           })
           .catch(() => {});
       }
@@ -544,9 +559,22 @@ export function startReading({
 
           // 采样率不一致是安卓/iOS 上常见的「有流但没声」原因
           if (inputPeak < DEAD_RMS) {
+            /* 先看抓到的 PCM 是不是真有波形。
+               分析器读数是 0、但有波形 —— 那是「用户还没开口」，不是设备坏了；
+               这种情况下重建上下文毫无意义，反而会把采样率换成 48k。
+               （重建后 frames 里就一半 16k 一半 48k，识别器整段听错，
+                这就是「三次里有一次识别不出来 / 只听到句末两个词」的根源。） */
+            let framePeak = 0;
+            for (const f of frames) {
+              for (let i = 0; i < f.length; i++) {
+                const a = f[i] < 0 ? -f[i] : f[i];
+                if (a > framePeak) framePeak = a;
+              }
+              if (framePeak >= 0.0005) break;
+            }
             const tr = stream.getAudioTracks()[0];
             const hwRate = tr && tr.getSettings ? tr.getSettings().sampleRate : null;
-            if (hwRate && Math.abs(hwRate - ctx.sampleRate) > 1) {
+            if (framePeak < 0.0005 && hwRate && Math.abs(hwRate - ctx.sampleRate) > 1) {
               const ctx2 = new AC({ sampleRate: hwRate });
               await wakeCtx(ctx2, 400);
               const a2 = attachAnalyser(ctx2, stream);
@@ -701,7 +729,8 @@ export function startReading({
 
         /* 本地识别：录完把整段 PCM 一次性喂进去。这一步要几秒，先把「识别中」告诉界面 */
         let localText = null;
-        let asrPath = null;   // fast = 词表命中，fallback/full = 自由解码
+        let asrPath = null;   // stream/fast = 词表约束，full = 自由解码
+        let localCoverage = null;  // 识别文本和预期文本的假名贴合度（0~1），null = 没预期
         let asrMs = null;
         let localAudioMs = null;
         let localAudioPeak = null;
@@ -728,37 +757,66 @@ export function startReading({
             onState && onState('recognizing');
             try {
               const { recognizeFloat32, tidyTranscript, kanaCoverage, localState } = await import('./asr-local.js');
-              /* 两段式：先用词表约束快速识别（实测 0.5 秒，是自由解码的 1/6），
-                 只有「识别结果和预期文本明显对不上」时才退回自由解码。
-                 这样既拿到速度，又不会因为词表里缺某个词就把分数打歪。 */
+              /* 三段式，按「和预期文本有多贴合」挑结果，而不是先到先得：
+                 1. 流式（带词表）：边说边算，说完几百毫秒就有；
+                 2. 整段词表解码：流式没听清时补一刀，0.5 秒；
+                 3. 自由解码：**只在**前两条都没拿到东西、或者贴合度低到没法用时才跑。
+                 第 3 步最慢（2~3 秒），而且没有任何约束 —— 单词语音那次
+                 「教育学读成了 じゃあ行こか骨格」就是它的产物。 */
               let t = '';
+              let cov = -1;
+              let grammarOk = true;
               const t0 = performance.now();
-              /* 流式结果优先：它已经把整段话算过了，这里只等最后一个 final，通常几百毫秒。
-                 贴合度不够（说话人声音太轻、噪、或说的不是预期这句）再走整段重算。 */
+              const covOf = (s) => (expect && expect.length ? kanaCoverage(s, expect) : 1);
+              const consider = (text, path) => {
+                if (!text) return;
+                const c = covOf(text);
+                if (c > cov) {
+                  t = text;
+                  cov = c;
+                  asrPath = path;
+                }
+              };
               if (streamRec && streamRec.fedFrames > 3) {
                 const sres = await streamRec.finish(5000);
+                grammarOk = streamRec.grammarOk !== false;
                 streamRec = null;
-                if (sres && (!expect || !expect.length || kanaCoverage(sres, expect) >= 0.75)) {
-                  t = sres;
-                  asrPath = 'stream';
-                }
+                consider(sres, 'stream');
               }
-              if (!t && grammar) {
-                const fast = await recognizeFloat32(pcm, localAudio.rate, { timeoutMs: 15000, grammar });
-                const ok = fast && (!expect || !expect.length || kanaCoverage(fast, expect) >= 0.75);
-                if (ok) {
-                  t = fast;
-                  asrPath = 'fast';
-                } else {
-                  asrPath = 'fallback';
+              if (mode === 'faithful') {
+                /* 对话：先要「听得全」，再谈「听得准」。
+                   自由解码拿到的是用户实际说的话，词表约束只当兜底补一刀。 */
+                if (!t || cov < 0.55) {
+                  const full = await recognizeFloat32(pcm, ASR_RATE, { timeoutMs: 25000 });
+                  const cf = covOf(full);
+                  if (full && (cf > cov + 0.08 || !t)) {
+                    t = full;
+                    cov = cf;
+                    asrPath = 'full';
+                  }
                 }
-              }
-              if (!t) {
-                t = await recognizeFloat32(pcm, localAudio.rate, { timeoutMs: 25000 });
-                asrPath = asrPath || 'full';
+                if (grammar && grammarOk && cov < 0.55) {
+                  const fast = await recognizeFloat32(pcm, ASR_RATE, { timeoutMs: 15000, grammar });
+                  consider(fast, 'guided');
+                }
+              } else {
+                if (grammar && grammarOk && cov < 0.75) {
+                  const fast = await recognizeFloat32(pcm, ASR_RATE, { timeoutMs: 15000, grammar });
+                  consider(fast, 'fast');
+                }
+                if (!t || cov < 0.35) {
+                  const full = await recognizeFloat32(pcm, ASR_RATE, { timeoutMs: 25000 });
+                  const cf = covOf(full);
+                  if (full && cf > cov + 0.08) {
+                    t = full;
+                    cov = cf;
+                    asrPath = 'full';
+                  }
+                }
               }
               asrMs = Math.round(performance.now() - t0);
               localText = tidyTranscript(t);
+              localCoverage = cov >= 0 ? Math.round(cov * 100) / 100 : null;
               transcript = localText || '';
               asrOk = true;
               asrReason = null;
@@ -789,6 +847,7 @@ export function startReading({
           ctxInfo,
           localAudioMs,
           asrPath,
+          coverage: localCoverage,
           asrMs,
           localAudioPeak,
           localAudioRms,
