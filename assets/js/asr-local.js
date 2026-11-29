@@ -1,0 +1,1012 @@
+/* 离线日语语音识别：在浏览器里跑 Vosk（Kaldi 的 WASM 版），全程不需要服务器。
+ *
+ * 为什么非做这个不可：
+ *   Web Speech API 在安卓上的 Chrome / Edge 里，识别是把音频发到 Google 服务器算的。
+ *   国内这条链路基本不通；Edge 安卓版更是连识别后端都没有。
+ *   表现就是——麦克风明明收到了声音（峰值正常），识别器却一个字都不给，
+ *   一直回 no-speech，最后只能按录音节奏打分。
+ *   Vosk 把模型下载到本机，识别在本地 Worker 里算，任何浏览器、断网都能用。
+ *
+ * 两个必须踩对的细节（踩过，别再改回去）：
+ * 1. 模型包**必须带一层顶层目录**。vosk-browser 解压时固定 stripFirstComponent=true，
+ *    会把路径第一层砍掉。如果 tar.gz 条目直接是 am/final.mdl，砍完就变成 final.mdl，
+ *    am/ graph/ ivector/ 全被拍平，于是 ivector 维度读不到，
+ *    报 "Ivector feature dimension mismatch: got -1 but network expects 40"，识别器创建失败。
+ * 2. 模型必须**自己存一份**。vosk-browser 0.0.8 里根本没有缓存（翻过它的源码：
+ *    没有任何 indexedDB / caches 调用，每次 createModel 都重新下载 + 重新解压），
+ *    所以「第二次打开不用再下」只能由我们保证 —— 见下面 loadArchive()。
+ *    浏览器 HTTP 缓存指望不上：手机浏览器动辄清缓存，夸克这类还会代理/限速。
+ */
+
+const VOSK_SRC = new URL('../asr/vosk.js', import.meta.url).href;
+const MODEL_URL = new URL('../asr/model.tar.gz', import.meta.url).href;
+/* 分片模式：Cloudflare Pages 之类的主机限制「单个文件 25MiB」，
+   47MB 的模型包放不进去，所以构建时切成 model.part1..N（各 16MB）并写一份清单。
+   清单不存在（本地开发、Netlify）就退回整包下载，两条路结果一样。 */
+const PARTS_MANIFEST = new URL('../data/model-parts.json', import.meta.url).href;
+const BROKEN_KEY = 'kotoba.asrBrowserBroken';
+
+/* 模型本体存在 Cache Storage 里（磁盘上，不占 JS 内存）。
+ * 换模型文件时把版本号加一，旧的自然作废。 */
+const CACHE_NAME = 'kotoba-asr-v1';
+const DOWNLOAD_STALL_MS = 20000;   // 20 秒一个字节都没动，就当这条路断了
+const CREATE_TIMEOUT_MS = 120000;  // 解压 48MB + 起 WASM，慢机器也要给够
+
+/** 首次需要下载的模型体积（MB），只用于文案 */
+export const MODEL_MB = 47;
+
+/* ---------------- 状态 ---------------- */
+
+export const localState = {
+  phase: 'idle',   // idle | loading | ready | failed
+  loaded: 0,       // 已下载字节
+  total: 0,        // 总字节（拿不到 content-length 时为 0）
+  startedAt: 0,    // 本次加载开始的时刻，用于显示耗时
+  cached: false,   // 本次是不是直接用的本地存档（true 时不会跑流量）
+  fromNetwork: false,
+  error: null,
+  lastError: null,
+  loadMs: 0
+};
+
+let voskNs = null;
+let model = null;
+let modelPromise = null;
+
+/* 浏览器识别是不是已经被证实不可用（存下来，下次直接走离线） */
+export function browserAsrKnownBroken() {
+  try {
+    return localStorage.getItem(BROKEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markBrowserAsrBroken() {
+  try {
+    localStorage.setItem(BROKEN_KEY, '1');
+  } catch {}
+}
+
+export function clearBrowserAsrBroken() {
+  try {
+    localStorage.removeItem(BROKEN_KEY);
+  } catch {}
+}
+
+export function isLocalAsrSupported() {
+  if (typeof window === 'undefined') return false;
+  const hasWasm = typeof WebAssembly === 'object';
+  const hasWorker = typeof Worker !== 'undefined';
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const hasAC = !!AC;
+  /* ScriptProcessor 是录音抓帧的唯一手段（AudioWorklet 在 http / 国产内核上更不可靠）。
+     夸克这类深度定制内核有可能把它摘掉 —— 摘掉了就抓不到 PCM，识别永远出不来，
+     而界面只会一直「正在听…」。所以必须算进「能不能用离线」的判断里。 */
+  const hasSP = !!(AC && AC.prototype && AC.prototype.createScriptProcessor);
+  return hasWasm && hasWorker && hasAC && hasSP;
+}
+
+/* ---------------- 本机存档 ---------------- */
+
+async function openModelCache() {
+  try {
+    if (typeof caches === 'undefined') return null;
+    return await caches.open(CACHE_NAME);
+  } catch {
+    return null;
+  }
+}
+
+/** 模型是否已经存在本机：true=有，false=没有，null=这个浏览器查不了 */
+export async function isModelCached() {
+  const c = await openModelCache();
+  if (!c) return null;
+  try {
+    const hit = await c.match(MODEL_URL);
+    return !!hit;
+  } catch {
+    return null;
+  }
+}
+
+/** 设置页「清理模型」用，释放 48MB */
+export async function clearModelCache() {
+  try {
+    if (typeof caches !== 'undefined') await caches.delete(CACHE_NAME);
+  } catch {}
+  localState.cached = false;
+}
+
+/* ---------------- 加载 ---------------- */
+
+function loadVoskScript() {
+  if (voskNs) return Promise.resolve(voskNs);
+  if (window.Vosk) {
+    voskNs = window.Vosk;
+    return Promise.resolve(voskNs);
+  }
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = VOSK_SRC;
+    s.async = true;
+    s.onload = () => {
+      if (window.Vosk) {
+        voskNs = window.Vosk;
+        resolve(voskNs);
+      } else {
+        reject(new Error('vosk.js 加载完但没挂上 Vosk'));
+      }
+    };
+    s.onerror = () => reject(new Error('vosk.js 加载失败'));
+    document.head.appendChild(s);
+  });
+}
+
+/**
+ * 下载模型包。
+ * 用 XHR 而不是 fetch：fetch 的流式读取（res.body.getReader）在夸克这类国产内核上
+ * 经常一个字节都不给 —— 界面就永远停在 0.0MB。XHR 有 onprogress 原生进度，
+ * 兼容性好得多，出错也有明确回调。
+ * 另外加「停滞看门狗」：20 秒进度不动就主动放弃并报错，
+ * 宁可让人看到「下载卡住了」，也别盯着 0.0MB 怀疑是自己网坏了。
+ */
+/**
+ * 分块下载（Range）。为什么不一次性请求 48MB：
+ *   手机网络（尤其国内到境外 CDN）上，一个 48MB 的长连接经常中途被掐断，
+ *   前面下的几十兆全废 —— 夸克上「进度一直 0.0MB」就是这样。
+ *   切成 4MB 一块，每块单独重试，卡住只损失这一块；而且进度是真实可见的。
+ * 服务器若忽略 Range（返回 200 整包），就退回一次性下载，不影响正确性。
+ */
+const CHUNK_BYTES = 4 * 1024 * 1024;
+const CHUNK_TRIES = 3;
+
+function sendRange(start, end, onBytes) {
+  return new Promise((resolve, reject) => {
+    let xhr;
+    try {
+      xhr = new XMLHttpRequest();
+    } catch (e) {
+      return reject(new Error('这个浏览器不支持 XMLHttpRequest'));
+    }
+    let settled = false;
+    let lastSeen = 0;
+    let lastMoveAt = Date.now();
+    let timer = null;
+
+    const cleanup = () => {
+      settled = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+      xhr.onprogress = xhr.onload = xhr.onerror = null;
+    };
+    const fail = (msg) => {
+      if (settled) return;
+      cleanup();
+      try { xhr.abort(); } catch {}
+      reject(new Error(msg));
+    };
+
+    try {
+      xhr.open('GET', MODEL_URL, true);
+      xhr.responseType = 'arraybuffer';
+      xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
+    } catch (e) {
+      return reject(new Error('模型下载请求发不出去：' + ((e && e.message) || e)));
+    }
+
+    xhr.onprogress = (e) => {
+      if (!e || !e.loaded) return;
+      if (e.loaded !== lastSeen) {
+        lastSeen = e.loaded;
+        lastMoveAt = Date.now();
+      }
+      onBytes && onBytes(e.loaded);
+    };
+    xhr.onload = () => {
+      if (settled) return;
+      const buf = xhr.response;
+      if (!buf || !buf.byteLength) return fail(`模型下载失败（HTTP ${xhr.status}）`);
+      const partial = xhr.status === 206;
+      let total = 0;
+      if (partial) {
+        const cr = xhr.getResponseHeader('Content-Range') || '';
+        const m = /\/(\d+)\s*$/.exec(cr);
+        if (m) total = Number(m[1]) || 0;
+      }
+      cleanup();
+      resolve({ buf, partial, total });
+    };
+    xhr.onerror = () => fail('下载中断（网络错误）');
+
+    timer = setInterval(() => {
+      if (settled) return;
+      if (Date.now() - lastMoveAt > DOWNLOAD_STALL_MS) {
+        fail(`下载卡住了（${Math.round(DOWNLOAD_STALL_MS / 1000)} 秒没有进度）`);
+      }
+    }, 2000);
+
+    try {
+      xhr.send();
+    } catch (e) {
+      fail('模型下载启动失败：' + ((e && e.message) || e));
+    }
+  });
+}
+
+/* ---------------- 分片下载（mainline：绕过 25MiB 单文件上限） ---------------- */
+
+async function readPartsManifest() {
+  try {
+    const r = await fetch(PARTS_MANIFEST, { cache: 'no-cache' });
+    if (!r.ok) return null;
+    const m = await r.json();
+    return m && Number(m.parts) > 0 && Number(m.size) > 0 ? m : null;
+  } catch {
+    return null;   // 没有清单 = 走整包下载
+  }
+}
+
+/** 下载单个分片（带进度与「卡住」看门狗） */
+function fetchPart(url, onBytes) {
+  return new Promise((resolve, reject) => {
+    let xhr;
+    try {
+      xhr = new XMLHttpRequest();
+    } catch {
+      return reject(new Error('这个浏览器不支持 XMLHttpRequest'));
+    }
+    let settled = false;
+    let lastSeen = 0;
+    let lastMoveAt = Date.now();
+    let timer = null;
+    const fail = (msg) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearInterval(timer);
+      try { xhr.abort(); } catch {}
+      reject(new Error(msg));
+    };
+    try {
+      xhr.open('GET', url, true);
+      xhr.responseType = 'arraybuffer';
+    } catch (e) {
+      return reject(new Error('分片请求发不出去：' + ((e && e.message) || e)));
+    }
+    xhr.onprogress = (e) => {
+      if (!e || !e.loaded) return;
+      if (e.loaded !== lastSeen) {
+        lastSeen = e.loaded;
+        lastMoveAt = Date.now();
+      }
+      onBytes && onBytes(e.loaded);
+    };
+    xhr.onload = () => {
+      if (settled) return;
+      const buf = xhr.response;
+      if (!buf || !buf.byteLength) return fail(`分片下载失败（HTTP ${xhr.status}）`);
+      settled = true;
+      if (timer) clearInterval(timer);
+      resolve(buf);
+    };
+    xhr.onerror = () => fail('分片下载中断（网络错误）');
+    timer = setInterval(() => {
+      if (settled) return;
+      if (Date.now() - lastMoveAt > DOWNLOAD_STALL_MS) {
+        fail(`分片下载卡住了（${Math.round(DOWNLOAD_STALL_MS / 1000)} 秒没有进度）`);
+      }
+    }, 2000);
+    try {
+      xhr.send();
+    } catch (e) {
+      fail('分片下载启动失败：' + ((e && e.message) || e));
+    }
+  });
+}
+
+/**
+ * 并行拉全部分片再拼起来。
+ * 为什么并发 3 路：分片本来就是给「单文件 25MiB」让路的，顺手把下载也变快了；
+ * 每片独立重试，某一片失败不会让前面下的白费。
+ */
+async function downloadParts(m, onProgress) {
+  const n = Number(m.parts);
+  const total = Number(m.size);
+  const loaded = new Array(n).fill(0);
+  const bufs = new Array(n).fill(null);
+  const emit = () => {
+    localState.loaded = loaded.reduce((a, b) => a + b, 0);
+    localState.total = total;
+    onProgress && onProgress({ phase: 'loading', loaded: localState.loaded, total });
+  };
+  emit();
+
+  const one = async (i) => {
+    const url = new URL(`../asr/model.part${i + 1}`, import.meta.url).href;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const buf = await fetchPart(url, (got) => {
+          loaded[i] = got;
+          emit();
+        });
+        bufs[i] = buf;
+        loaded[i] = buf.byteLength;
+        emit();
+        return;
+      } catch (e) {
+        lastErr = e;
+        loaded[i] = 0;
+        emit();
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+    throw lastErr || new Error('分片下载失败');
+  };
+
+  // 3 路并发
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < n) {
+      const i = cursor++;
+      await one(i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, n) }, () => worker()));
+
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const b of bufs) {
+    out.set(new Uint8Array(b), off);
+    off += b.byteLength;
+  }
+  if (off !== total) throw new Error(`分片拼接失败（${off} / ${total} 字节）`);
+  localState.loaded = total;
+  localState.total = total;
+  onProgress && onProgress({ phase: 'loading', loaded: total, total });
+  return out.buffer;
+}
+
+async function downloadRanged(onProgress) {
+  localState.loaded = 0;
+  localState.total = 0;
+
+  const parts = [];
+  let offset = 0;
+  let total = 0;
+
+  for (let guard = 0; guard < 200; guard++) {
+    const startAt = offset;
+    const end = total ? Math.min(startAt + CHUNK_BYTES - 1, total - 1) : startAt + CHUNK_BYTES - 1;
+    const want = end - startAt + 1;
+    let res = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < CHUNK_TRIES && !res; attempt++) {
+      try {
+        res = await sendRange(startAt, end, (inChunk) => {
+          localState.loaded = startAt + inChunk;
+          onProgress &&
+            onProgress({ phase: 'loading', loaded: localState.loaded, total: total || localState.total });
+        });
+      } catch (e) {
+        lastErr = e;
+        if (attempt < CHUNK_TRIES - 1) await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+    if (!res) throw lastErr || new Error('模型下载失败');
+
+    // 服务器忽略了 Range，整包给回来了：直接用它
+    if (!res.partial) {
+      localState.loaded = res.buf.byteLength;
+      localState.total = res.buf.byteLength;
+      onProgress &&
+        onProgress({ phase: 'loading', loaded: localState.loaded, total: localState.total });
+      return res.buf;
+    }
+
+    if (!total && res.total) {
+      total = res.total;
+      localState.total = total;
+    }
+    parts.push(res.buf);
+    offset += res.buf.byteLength;
+    localState.loaded = offset;
+    onProgress &&
+      onProgress({ phase: 'loading', loaded: offset, total: total || localState.total || offset });
+
+    if (total && offset >= total) break;
+    // 拿不到总长时：这一块没吃满就说明到头了
+    if (!total && res.buf.byteLength < want) break;
+  }
+
+  const out = new Uint8Array(offset);
+  let o = 0;
+  for (const p of parts) {
+    out.set(new Uint8Array(p), o);
+    o += p.byteLength;
+  }
+  return out.buffer;
+}
+
+/** 超时包装：worker 挂掉时 createModel 的 Promise 会永远不落定 */
+function withTimeout(promise, ms, msg) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(msg)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e instanceof Error ? e : new Error(msg));
+      }
+    );
+  });
+}
+
+/** 有分片清单就并行拉分片，否则整包（带 Range）下载 */
+async function downloadArchive(onProgress) {
+  localState.loaded = 0;
+  localState.total = 0;
+  const m = await readPartsManifest();
+  if (m) return downloadParts(m, onProgress);
+  return downloadRanged(onProgress);
+}
+
+/**
+ * 取模型包：先本机存档，没有才走网络，下完存一份。
+ * 命中的时候一个字节流量都不用跑，只剩解压时间。
+ */
+async function loadArchive(onProgress) {
+  const cache = await openModelCache();
+
+  if (cache) {
+    try {
+      const hit = await cache.match(MODEL_URL);
+      if (hit) {
+        const blob = await hit.blob();
+        if (blob && blob.size > 1024 * 1024) {
+          localState.cached = true;
+          localState.loaded = blob.size;
+          localState.total = blob.size;
+          onProgress &&
+            onProgress({ phase: 'loading', loaded: localState.loaded, total: localState.total, cached: true });
+          return blob;
+        }
+        // 存档坏了（只有几百字节），删掉重下
+        try { await cache.delete(MODEL_URL); } catch {}
+      }
+    } catch {}
+  }
+
+  const buf = await downloadArchive(onProgress);
+  localState.fromNetwork = true;
+
+  // 存一份，下次直接读。存不下也不要紧，本次照样能用。
+  if (cache) {
+    try {
+      await cache.put(
+        MODEL_URL,
+        new Response(buf, {
+          headers: { 'content-type': 'application/gzip', 'content-length': String(buf.byteLength) }
+        })
+      );
+      localState.cached = true;
+    } catch {}
+  }
+  return new Blob([buf], { type: 'application/gzip' });
+}
+
+/**
+ * 准备好模型（已就绪则立即返回）。
+ * 首次从网络下载约 48MB；之后从 Cache Storage 读，不再耗流量。
+ * @param {(p:{phase:string,loaded?:number,total?:number,ms?:number,cached?:boolean,unpacking?:boolean})=>void} onProgress
+ */
+export function ensureReady(onProgress) {
+  if (model) return Promise.resolve(model);
+  if (modelPromise) return modelPromise;
+
+  const t0 = Date.now();
+  modelPromise = (async () => {
+    if (!isLocalAsrSupported()) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      throw new Error(
+        !AC
+          ? '这个浏览器没有 AudioContext，离线识别跑不起来'
+          : !(AC.prototype && AC.prototype.createScriptProcessor)
+            ? '这个浏览器没有 ScriptProcessor，抓不到麦克风数据（换 Chrome 或 Edge 打开即可）'
+            : '这个浏览器缺 WebAssembly / Worker，跑不了离线识别'
+      );
+    }
+    localState.phase = 'loading';
+    localState.startedAt = Date.now();
+    localState.error = null;
+    localState.cached = false;
+    localState.fromNetwork = false;
+    onProgress && onProgress({ phase: 'loading', loaded: 0, total: 0 });
+
+    // 尽量让浏览器别把这份存档清掉（48MB，清了就得重下）
+    try {
+      if (navigator.storage && navigator.storage.persist) await navigator.storage.persist();
+    } catch {}
+
+    const blob = await loadArchive(onProgress);
+
+    onProgress &&
+      onProgress({
+        phase: 'loading',
+        loaded: localState.loaded,
+        total: localState.total,
+        unpacking: true,
+        cached: localState.cached
+      });
+
+    const Vosk = await loadVoskScript();
+    /* 把 blob 地址递给 worker。以前误以为「blob 地址每次都变会打不中 vosk 的缓存」——
+       vosk-browser 根本没有缓存（源码里搜不到 indexedDB / caches），
+       真正的缓存由上面的 Cache Storage 负责，这里只负责把字节交过去。 */
+    const url = URL.createObjectURL(blob);
+    try {
+      model = await withTimeout(
+        Vosk.createModel(url),
+        CREATE_TIMEOUT_MS,
+        '模型解压超时（这个设备的性能或内存可能不够）'
+      );
+    } catch (e) {
+      throw new Error(
+        (e && e.message) || '离线模型解压失败（内存不足，或这个内核不支持 WASM 版 Kaldi）'
+      );
+    } finally {
+      // createModel resolve 之后 worker 已经读完，晚一点再释放
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch {}
+      }, 8000);
+    }
+
+    localState.loadMs = Date.now() - t0;
+    localState.phase = 'ready';
+    onProgress && onProgress({ phase: 'ready', ms: localState.loadMs, cached: localState.cached });
+    return model;
+  })();
+
+  modelPromise.catch((err) => {
+    localState.phase = 'failed';
+    localState.error = (err && err.message) || String(err);
+    modelPromise = null;
+  });
+
+  return modelPromise;
+}
+
+/** 预热：页面空闲时偷偷把模型准备好（不阻塞交互） */
+export function warmUp() {
+  if (model || modelPromise) return;
+  ensureReady().catch(() => {});
+}
+
+/* 调试用：拿到已加载的模型（没加载就返回 null） */
+export function peekModel() {
+  return model;
+}
+
+/* ---------------- 词表约束 ---------------- */
+
+/* 把「这一刻用户可能会说的话」编成 Vosk 的词表，做约束解码。
+ * 同一段音频、同一台机器的实测对比：
+ *   无约束  3340ms → 駅 は どこ です か
+ *   带词表   507ms → えき は どこ です か      ← 快 6 倍，而且不会跑到别的词上
+ * 因为跟读知道目标句、单词跟读知道那个词、脚本对话知道那几个选项，
+ * 这些场合都应该带词表；只有完全自由说话（没有候选）时才不带。
+ *
+ * 约束解码的另一个好处是输出偏假名（词表里给的是假名读音），
+ * 正好和 scoring.js 的「假名轨」对齐，不会被汉字写法差异扣分。 */
+
+/* 只切「格助词」和常见助动词。
+   别把 も/な/か/ね/よ 当分隔符：这样「もう」「なりました」会被切成
+   「も＋う」「な＋り＋ました」，词库里反而查不到。 */
+const AUX = ['ください', 'ましょう', 'ません', 'ました', 'まして', 'です', 'ます', 'でし', 'した', 'して', 'たい', 'ない', 'から', 'まで', 'けど', 'ので'];
+const PARTICLES = new Set('はがをにでとのへ'.split(''));
+
+function toHiragana(s) {
+  return String(s || '').replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+}
+
+function stripPunct(s) {
+  return String(s || '').replace(/[\s、。．，,!?！？・「」『』（）()…~〜ー－\-—]/g, '');
+}
+
+/** 粗切词：内容词成块，助词/助动词单独成 token（Vosk 词表是按词喂的） */
+function tokenize(src) {
+  const s = stripPunct(src);
+  const out = [];
+  let buf = '';
+  const flush = () => {
+    if (buf) out.push(buf);
+    buf = '';
+  };
+  for (let i = 0; i < s.length; ) {
+    let hit = null;
+    for (const a of AUX) {
+      if (s.startsWith(a, i)) {
+        hit = a;
+        break;
+      }
+    }
+    if (hit) {
+      flush();
+      out.push(hit);
+      i += hit.length;
+      continue;
+    }
+    const c = s[i];
+    if (PARTICLES.has(c)) {
+      flush();
+      out.push(c);
+      i++;
+      continue;
+    }
+    buf += c;
+    i++;
+  }
+  flush();
+  return out;
+}
+
+/**
+ * 由候选句构造 Vosk 词表。
+ * @param {string[]} texts 候选文本（汉字写法、假名写法都传进来，模型词库里总有一种能命中）
+ * @returns {string|null} JSON 数组字符串；候选太少时返回 null（无约束）
+ */
+export function buildGrammar(texts = []) {
+  const set = new Set();
+  for (const raw of texts) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    /* 汉字写法和假名写法各切一遍：词库里有「トイレ」没有「といれ」这种情况很常见 */
+    /* 先按标点断句再切词：跨逗号合并会造出「ません道」这种不存在的词 */
+    for (const clause of t.split(/[、。．，,!?！？\s]+/)) {
+      if (!clause) continue;
+      for (const variant of [stripPunct(clause), toHiragana(stripPunct(clause))]) {
+      const parts = tokenize(variant).filter((w) => w && w.length <= 12);
+      for (const w of parts) set.add(w);
+      /* 再补「相邻两个 token 合并」的形式：词库里究竟收的是「なりました」
+         还是「なり＋ました」无从知道，两种都给。合并只在同一句内做，
+         跨句合并会造出「かえき」这种不存在的词，只会添乱。 */
+      for (let i = 0; i + 1 < parts.length; i++) {
+        const merged = parts[i] + parts[i + 1];
+        if (merged.length <= 12) set.add(merged);
+      }
+      }
+    }
+  }
+  const words = [...set];
+  if (words.length < 2) return null;
+  return JSON.stringify(words);
+}
+
+/**
+ * 识别结果和「预期文本」的贴合度（0~1）：只看假名，按 LCS 覆盖率算。
+ * 用来判断「词表约束这次是不是真的听对了」，不对就退回无约束识别。
+ */
+export function kanaCoverage(spoken, expectList = []) {
+  const a = kanaSeq(spoken);
+  if (!a) return 0;
+  let best = 0;
+  for (const e of expectList) {
+    const b = kanaSeq(e);
+    if (!b) continue;
+    const hit = lcsLen(a, b);
+    /* 分母取两者的较长者：只读到半句、或者词表把句子听成残缺的一串，
+       都不能算「贴合」。只用 expect 长度当分母会给残缺结果虚高的分。 */
+    best = Math.max(best, hit / Math.max(1, Math.max(a.length, b.length)));
+  }
+  return Math.min(1, best);
+}
+
+function kanaSeq(s) {
+  return toHiragana(stripPunct(s)).replace(/[^ぁ-ゖーa-z0-9]/g, '');
+}
+
+function lcsLen(a, b) {
+  const n = a.length;
+  const m = b.length;
+  if (!n || !m) return 0;
+  let prev = new Uint16Array(m + 1);
+  let cur = new Uint16Array(m + 1);
+  for (let i = 1; i <= n; i++) {
+    const ca = a[i - 1];
+    for (let j = 1; j <= m; j++) {
+      cur[j] = ca === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+    }
+    const t = prev;
+    prev = cur;
+    cur = t;
+    cur.fill(0);
+  }
+  return prev[m];
+}
+
+/* ---------------- 识别 ---------------- */
+
+/**
+ * 识别前的音频整形。手机远场录音有三个问题会让小模型直接吐空：
+ *   1. 音量偏小（用户在手臂距离说话，AGC 又被浏览器关掉了）——Kaldi 训练数据是归一化的，
+ *      输入峰值只有 0.02 时识别率断崖式下跌；
+ *   2. 首尾各带 1~2 秒静音（VAD 要等 2.2 秒静音才收工，尾巴一定很长）；
+ *   3. 有直流偏置（部分安卓机麦克风路径带 offset）。
+ * 这里依次去直流、裁首尾静音、把峰值拉到 0.9。放大倍数封顶 20 倍，避免把底噪一起轰起来。
+ * 返回的 info 会写进 localState.lastAttempt，手机上出问题时能看出来是哪一步没做对。
+ */
+export function conditionPcm(pcm, sampleRate = 16000) {
+  const n = pcm.length;
+  const info = { inSec: +(n / sampleRate).toFixed(2), peak: 0, rms: 0, gain: 1, trimmedSec: 0, outSec: 0 };
+  if (!n) return { pcm, rate: sampleRate, info };
+
+  let peak = 0;
+  let sum = 0;
+  let dc = 0;
+  for (let i = 0; i < n; i++) {
+    const v = pcm[i];
+    sum += v * v;
+    dc += v;
+    const a = v < 0 ? -v : v;
+    if (a > peak) peak = a;
+  }
+  info.peak = Math.round(peak * 1000) / 1000;
+  info.rms = Math.round(Math.sqrt(sum / n) * 10000) / 10000;
+  dc /= n;
+
+  let src = pcm;
+  if (Math.abs(dc) > 0.005) {
+    src = new Float32Array(n);
+    for (let i = 0; i < n; i++) src[i] = pcm[i] - dc;
+  }
+
+  /* 端点：20ms 一窗判断有声。
+     绝对门限必须放得很低（0.0015）：说话轻的人整段峰值可能只有 0.03，
+     用 0.006 这种固定门限会把句中较轻的后半句当成静音裁掉，
+     表现就是「只识别出前半句」。主要判据用相对峰值 4%。 */
+  const win = Math.max(1, Math.round(sampleRate * 0.02));
+  const thr = Math.max(0.0015, peak * 0.04);
+  let first = -1;
+  let last = -1;
+  for (let s = 0; s + win <= n; s += win) {
+    let e = 0;
+    for (let i = s; i < s + win; i++) e += src[i] * src[i];
+    if (Math.sqrt(e / win) > thr) {
+      if (first < 0) first = s;
+      last = s + win;
+    }
+  }
+
+  let a = 0;
+  let b = n;
+  if (first >= 0 && last > first) {
+    const head = Math.round(sampleRate * 0.15); // 前留 150ms，别切掉起音
+    const tail = Math.round(sampleRate * 0.3);  // 后留 300ms，留住句尾
+    const a2 = Math.max(0, first - head);
+    const b2 = Math.min(n, last + tail);
+    if (b2 - a2 >= sampleRate * 0.25) {
+      a = a2;
+      b = b2;
+      info.trimmedSec = +((n - (b - a)) / sampleRate).toFixed(2);
+    }
+  }
+
+  const out = new Float32Array(b - a);
+  let outPeak = 0;
+  for (let i = a; i < b; i++) {
+    const v = src[i];
+    out[i - a] = v;
+    const av = v < 0 ? -v : v;
+    if (av > outPeak) outPeak = av;
+  }
+  if (outPeak > 0.0005 && outPeak < 0.9) {
+    const g = Math.min(25, 0.9 / outPeak);
+    for (let i = 0; i < out.length; i++) out[i] *= g;
+    info.gain = Math.round(g * 100) / 100;
+  }
+  info.outSec = +(out.length / sampleRate).toFixed(2);
+  return { pcm: out, rate: sampleRate, info };
+}
+
+/**
+ * 识别一段 16kHz 单声道 PCM。
+ * @param {Float32Array} pcm
+ * @param {number} sampleRate
+ * @param {{grammar?: string, timeoutMs?: number}} opts grammar 是 JSON 数组字符串，限定词表能显著提高小模型准确率
+ * @returns {Promise<string>}
+ */
+export async function recognizeFloat32(pcm, sampleRate = 16000, { grammar, timeoutMs = 20000 } = {}) {
+  const m = await ensureReady();
+  if (!pcm || !pcm.length) return '';
+
+  const shaped = conditionPcm(pcm, sampleRate);
+
+  /* 冷启动竞态：worker 里创建识别器是异步的，刚发完 create 就把音频塞过去，
+     音频会先到、识别器还没进 map，worker 直接「Not ready」丢掉整段音频，
+     表现是识别结果为空且不报错。第一次用必然踩到。
+     所以这里重试几次，间隔逐次拉长（第一次编译解码图最慢）。
+
+     第三次换成**原始音频**再试：整形对绝大多数录音是加分，但万一某段录音被裁坏了
+     （比如整句都很轻，端点判断把它裁成一小截），原始音频还有机会救回来。 */
+  const tries = [
+    { data: shaped.pcm, rate: shaped.rate, wait: 0, tag: 'shaped' },
+    { data: shaped.pcm, rate: shaped.rate, wait: 250, tag: 'shaped-retry' },
+    { data: pcm, rate: sampleRate, wait: 700, tag: 'raw' }
+  ];
+  /* 带词表时解码是强约束的，同一段音频重跑结果基本一样，
+     所以只需「整形音频 → 原始音频」两次；少一次重试就少一半等待时间。 */
+  const plan = grammar ? [tries[0], tries[2]] : tries;
+  for (const t of plan) {
+    if (t.wait) await new Promise((r) => setTimeout(r, t.wait));
+    const text = await recognizeOnce(m, t.data, t.rate, grammar, timeoutMs, { prep: shaped.info, tag: t.tag });
+    if (text) return text;
+  }
+  return '';
+}
+
+/**
+ * 流式识别：录音的同时就把音频喂进去，说完只需等最后一个 final。
+ * 整段解码要等录音结束才开始算（5.7 秒的句子约 5.5 秒），流式把这个时间
+ * 和说话时间重叠掉，说完基本就出结果。
+ *
+ * 坑：worker 会 transfer 掉传进去的 buffer，所以每次都要传副本，
+ * 否则上层留着的录音会变成全 0，后面兜底的整段识别就废了。
+ */
+export async function beginStream({ grammar = null, sampleRate = 16000 } = {}) {
+  const m = await ensureReady();
+  const sr = Math.round(sampleRate) || 16000;
+  let rec = null;
+  try {
+    rec = grammar ? new m.KaldiRecognizer(sr, grammar) : new m.KaldiRecognizer(sr);
+  } catch {
+    rec = new m.KaldiRecognizer(sr);
+  }
+  const parts = [];
+  let fed = 0;
+  let closed = false;
+  let onFinal = null;
+
+  const flushFinal = () => {
+    const f = onFinal;
+    onFinal = null;
+    if (f) f();
+  };
+  rec.on('result', (msg) => {
+    const t = msg && msg.result && msg.result.text;
+    if (t && t !== '[unk]') parts.push(t);
+    if (closed) flushFinal();
+  });
+  rec.on('error', (msg) => {
+    localState.lastError = (msg && msg.error) || 'stream error';
+    flushFinal();
+  });
+
+  return {
+    get fedFrames() {
+      return fed;
+    },
+    /* rate 允许逐帧覆盖：上层在「测不到声音」时会把 AudioContext 按硬件采样率重建，
+       采样率可能从 16000 变成 48000。如果这里写死创建时的 sr，
+       重建之后每帧都会按错误采样率换算，识别结果就是空的。 */
+    feed(frame, rate) {
+      if (closed || !frame || !frame.length) return;
+      fed++;
+      const r = Math.round(rate) || sr;
+      try {
+        rec.acceptWaveformFloat(new Float32Array(frame), r);
+      } catch {}
+    },
+    finish(timeoutMs = 5000) {
+      return new Promise((resolve) => {
+        if (closed) return resolve(tidyTranscript(parts.join(' ')));
+        closed = true;
+        let settled = false;
+        const timer = setTimeout(done, timeoutMs);
+        function done() {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            rec.remove();
+          } catch {}
+          resolve(tidyTranscript(parts.join(' ')));
+        }
+        onFinal = done;
+        try {
+          rec.retrieveFinalResult();
+        } catch {
+          done();
+        }
+      });
+    },
+    abort() {
+      closed = true;
+      try {
+        rec.abort();
+      } catch {}
+      try {
+        rec.remove();
+      } catch {}
+    }
+  };
+}
+
+function recognizeOnce(m, pcm, sampleRate, grammar, timeoutMs, extra = {}) {
+  const dbg = { t: Date.now(), results: 0, errors: 0, threw: null, ms: 0, len: pcm.length, sr: sampleRate };
+  if (extra.prep) dbg.prep = extra.prep;
+  if (extra.tag) dbg.tag = extra.tag;
+  localState.lastAttempt = dbg;
+  let rec = null;
+  try {
+    rec = grammar ? new m.KaldiRecognizer(sampleRate, grammar) : new m.KaldiRecognizer(sampleRate);
+  } catch {
+    rec = new m.KaldiRecognizer(sampleRate);
+  }
+
+  const parts = [];
+  return new Promise((resolve) => {
+    let done = false;
+    let finalizing = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      dbg.ms = Date.now() - dbg.t;
+      dbg.text = parts.join('');
+      try {
+        rec.remove();
+      } catch {}
+      resolve(parts.join(''));
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+
+    // 一段话里可能有多个断句，Kaldi 每断一次发一次 result；
+    // retrieveFinalResult 之后收到的才算最后一段，收到就收工。
+    rec.on('result', (msg) => {
+      const t = msg && msg.result && msg.result.text;
+      dbg.results++;
+      dbg.last = t;
+      if (t && t !== '[unk]') parts.push(t);
+      if (finalizing) {
+        clearTimeout(timer);
+        finish();
+      }
+    });
+    rec.on('error', (msg) => {
+      dbg.errors++;
+      dbg.err = (msg && msg.error) || 'recognizer error';
+      localState.lastError = dbg.err;
+      clearTimeout(timer);
+      finish();
+    });
+
+    try {
+      /* 一次性整段喂，**不要**改成分块循环。
+         试过按 4096 采样分块喂，结果长句只识别出前半句：
+         vosk-browser 内部会把送进去的 Float32Array 底层 buffer transfer 给 worker，
+         第一次 transfer 之后整个 ArrayBuffer 被 detach，后面几块全是 0。 */
+      rec.acceptWaveformFloat(pcm, sampleRate);
+      finalizing = true;
+      rec.retrieveFinalResult();
+      setTimeout(() => {
+        clearTimeout(timer);
+        finish();
+      }, 12000);
+    } catch (e) {
+      dbg.threw = String((e && e.message) || e);
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
+/** Vosk 输出是空格分隔的片假名，去掉空格和 [unk] 之后跟假名轨对齐 */
+export function tidyTranscript(text) {
+  return String(text || '')
+    .replace(/\[unk\]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}

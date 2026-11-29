@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>ことば · 日语口语自练</title>
+  <meta name="description" content="真实场景日语对话 + 跟读发音评分，练到说得出口。" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>🗣️</text></svg>" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-in">
+      <a class="brand" href="#/">
+        <b>ことば</b>
+        <span>日语口语自练</span>
+      </a>
+      <nav class="nav">
+        <a href="#/">场景</a>
+        <a href="#/textbook">课本</a>
+        <a href="#/records">我的记录</a>
+        <button id="settingsBtn">设置</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container" id="app">
+    <div class="loading">加载中…</div>
+  </main>
+
+  <div id="settingsModal"></div>
+  <div id="toast"></div>
+
+  <script type="module" src="assets/js/app.js"></script>
+</body>
+</html>
