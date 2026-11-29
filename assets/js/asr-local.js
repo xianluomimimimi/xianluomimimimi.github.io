@@ -29,7 +29,10 @@ const BROKEN_KEY = 'kotoba.asrBrowserBroken';
 /* 模型本体存在 Cache Storage 里（磁盘上，不占 JS 内存）。
  * 换模型文件时把版本号加一，旧的自然作废。 */
 const CACHE_NAME = 'kotoba-asr-v1';
-const DOWNLOAD_STALL_MS = 20000;   // 20 秒一个字节都没动，就当这条路断了
+/* 多久没动静算「断了」。20 秒对手机热点够用，但 github.io 这种被限速到
+   20KB/s 的线路经常几十秒才吐一个数据块，20 秒就误判成卡死。
+   放到 45 秒：真断网也会在 45 秒内报错，慢速线路则能活下来。 */
+const DOWNLOAD_STALL_MS = 45000;
 const CREATE_TIMEOUT_MS = 120000;  // 解压 48MB + 起 WASM，慢机器也要给够
 
 /** 首次需要下载的模型体积（MB），只用于文案 */
